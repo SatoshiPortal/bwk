@@ -1,0 +1,22 @@
+[package]
+name = "bwk-bbqr"
+version = "0.1.0"
+description = "BBQR split and join of binary data, in hex, base32 or zlib"
+readme = "README.md"
+license-file.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+
+[dependencies]
+bwk-deflate = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+default = ["zlib"]
+zlib = ["dep:bwk-deflate"]
+
+[dev-dependencies]
+# The test payloads bwk-deflate shares, so this crate builds its tests standalone.
+bwk-deflate = { workspace = true, features = ["test"] }

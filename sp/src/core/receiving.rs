@@ -21,7 +21,7 @@ use crate::core::{
         ecdh::shared_secret_point, Parity, PublicKey, Scalar, Secp256k1, SecretKey, XOnlyPublicKey,
     },
     utils::{
-        common::{calculate_P_n, calculate_t_n, Network, SilentPaymentAddress},
+        common::{calculate_P_n, calculate_t_n},
         hash::{calculate_input_hash, LabelHash},
     },
 };
@@ -30,6 +30,7 @@ use bitcoin::{
     hashes::{hash160, Hash},
     ScriptBuf, TxIn, TxOut,
 };
+use bwk_address::{backend::rust_bitcoin::SilentPaymentAddress, sp::Network};
 use serde::{
     de::{self, SeqAccess, Visitor},
     ser::{SerializeStruct, SerializeTuple},
@@ -112,10 +113,11 @@ pub fn eligible_input_pubkey(input: &TxIn, prevout: &TxOut) -> Result<Option<Pub
         if !script_sig.is_empty() {
             return Err(Error::InvalidInput("non-empty P2TR scriptSig".to_string()));
         }
-        let has_annex = witness
-            .last()
-            .and_then(|item| item.first())
-            .is_some_and(|byte| *byte == 0x50);
+        let has_annex = witness.len() > 1
+            && witness
+                .last()
+                .and_then(|item| item.first())
+                .is_some_and(|byte| *byte == 0x50);
         let stack_len = witness.len() - usize::from(has_annex);
         if stack_len == 0 {
             return Err(Error::InvalidInput("empty P2TR witness".to_string()));
@@ -667,8 +669,8 @@ mod tests {
     use crate::core::{
         receiving::Receiver,
         secp256k1::{PublicKey, Secp256k1, SecretKey},
-        utils::common::Network,
     };
+    use bwk_address::sp::Network;
     use serde_json::{json, Value};
 
     fn receiver() -> Receiver {

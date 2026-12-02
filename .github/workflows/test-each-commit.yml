@@ -59,6 +59,7 @@ jobs:
           ref: ${{ matrix.commit.sha }}
       - name: Stage ci-checks.sh from PR tip
         run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.head.sha }}
           git show ${{ github.event.pull_request.head.sha }}:scripts/ci-checks.sh \
             > "$RUNNER_TEMP/ci-checks.sh"
           chmod +x "$RUNNER_TEMP/ci-checks.sh"
@@ -90,6 +91,7 @@ jobs:
           ref: ${{ matrix.commit.sha }}
       - name: Stage ci-checks.sh from PR tip
         run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.head.sha }}
           git show ${{ github.event.pull_request.head.sha }}:scripts/ci-checks.sh \
             > "$RUNNER_TEMP/ci-checks.sh"
           chmod +x "$RUNNER_TEMP/ci-checks.sh"
@@ -137,6 +139,7 @@ jobs:
           ref: ${{ matrix.commit.sha }}
       - name: Stage ci-checks.sh from PR tip
         run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.head.sha }}
           git show ${{ github.event.pull_request.head.sha }}:scripts/ci-checks.sh \
             > "$RUNNER_TEMP/ci-checks.sh"
           chmod +x "$RUNNER_TEMP/ci-checks.sh"
@@ -174,6 +177,7 @@ jobs:
           ref: ${{ matrix.commit.sha }}
       - name: Stage ci-checks.sh from PR tip
         run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.head.sha }}
           git show ${{ github.event.pull_request.head.sha }}:scripts/ci-checks.sh \
             > "$RUNNER_TEMP/ci-checks.sh"
           chmod +x "$RUNNER_TEMP/ci-checks.sh"
@@ -204,6 +208,7 @@ jobs:
           ref: ${{ matrix.commit.sha }}
       - name: Stage ci-checks.sh from PR tip
         run: |
+          git fetch --no-tags origin ${{ github.event.pull_request.head.sha }}
           git show ${{ github.event.pull_request.head.sha }}:scripts/ci-checks.sh \
             > "$RUNNER_TEMP/ci-checks.sh"
           chmod +x "$RUNNER_TEMP/ci-checks.sh"

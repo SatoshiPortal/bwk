@@ -14,6 +14,11 @@ members = [
     "mitm",
     "hwi", "hwi/cli",
     "secp256k1_spscan-sys",
+    "bbqr",
+    "deflate",
+    "qr",
+    "camera",
+    "address",
 ]
 
 [workspace.package]
@@ -56,6 +61,20 @@ corepc-node = { version = "0.10", features = ["download", "29_0"] }
 electrsd = { git = "https://github.com/pythcoiner/electrsd.git", branch = "buffered_logs" }
 dns-lookup = "2.0"
 trybuild = "1.0"
+qrcodegen = "=1.8.0"
+quircs = "=0.10.3"
+# Camera capture: V4L2 on Linux through nokhwa. On macOS bwk-camera drives its own
+# AVFoundation session, nokhwa cannot pick a 720p preset there. On Windows it drives
+# Media Foundation itself, nokhwa drops the modes with a fractional frame rate.
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-native"] }
+nokhwa-bindings-macos = "=0.2.4"
+flume = "0.11"
+objc = "0.2"
+v4l = "0.14"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+bwk-bbqr = { path = "bbqr" }
+bwk-deflate = { path = "deflate" }
+bipqr = { git = "https://github.com/pythcoiner/bipqr", rev = "d7363e0ea67af01b0407deff5f33c499a627f897", default-features = false }
 
 # spdk dependencies
 secp256k1_spscan-sys = { path = "secp256k1_spscan-sys" }
@@ -63,7 +82,6 @@ blindbitd = { git = "https://github.com/pythcoiner/blindbitd.git" }
 bdk_coin_select = "0.4.0"
 secp256k1 = { version = "0.29.1", features = ["rand", "global-context"] }
 bitcoin_hashes = "0.13.0"
-bech32 = "0.9"
 bimap = "0.6"
 ureq = { version = "3.5", default-features = false }
 
@@ -79,6 +97,9 @@ bwk-persist = { path = "persist" }
 bwk-utils = { path = "utils" }
 bwk-p2p = { path = "p2p" }
 bwk = { path = "bwk" }
+bwk-qr = { path = "qr", default-features = false }
+bwk-camera = { path = "camera" }
+bwk-address = { path = "address" }
 # bwk-error is the in-house derive. Aliasing the package as `thiserror` is deliberate,
 # not an oversight: error definitions across the tree keep reading `thiserror::Error`,
 # so the switch is a one-line manifest change instead of a rename touching every error

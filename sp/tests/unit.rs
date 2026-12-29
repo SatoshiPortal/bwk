@@ -398,7 +398,7 @@ fn test_concurrent_reads_coin_store() {
             // Read operations
             let guard = store_clone.lock().expect("poisoned");
             let _coins = guard.coins();
-            let _balance = guard.balance();
+            let _balance = guard.spendable_balance();
             let _state = guard.spendable_coins();
             let _len = guard.len();
             drop(guard);
@@ -451,7 +451,7 @@ fn test_no_deadlock_coin_then_label() {
         for _ in 0..100 {
             {
                 let coins = coin_store_2.lock().expect("poisoned");
-                let _ = coins.balance();
+                let _ = coins.spendable_balance();
             }
             // Release coin_store before acquiring label_store
             {
@@ -495,7 +495,7 @@ fn test_concurrent_writes_different_stores() {
                 tx: None,
                 fee: None,
                 label: Some(format!("tx {i}")),
-                height: Some(100 + i),
+                inclusion: common::reported_at(100 + i),
                 timestamp: None,
                 change: 0,
             });

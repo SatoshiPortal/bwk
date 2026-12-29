@@ -1,4 +1,4 @@
-//! Unified views of coins and spendable totals across the SP account and its
+//! Unified views of coins and balances across the SP account and its
 //! BIP32 sub-accounts.
 //!
 //! The SP [`Account`](crate::account::Account) embeds zero or more scanner
@@ -30,13 +30,19 @@ pub struct UnifiedCoin {
     pub label: Option<String>,
 }
 
-/// Aggregated spendable totals across the SP account and every sub-account.
+/// The balances across the SP account and every sub-account, each coin in one of
+/// them only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SpendableSummary {
+pub struct Balances {
     /// Number of confirmed spendable coins.
     pub confirmed_count: u64,
     /// Total value of confirmed spendable coins.
     pub confirmed_balance: Amount,
+    /// Number of coins a server reported in a block that are not proven yet.
+    pub unverified_count: u64,
+    /// Total value of these unverified coins, in no other total. Those of a
+    /// sub-account are spendable, the SP ones are not.
+    pub unverified_balance: Amount,
     /// Number of unconfirmed (mempool) spendable coins.
     pub unconfirmed_count: u64,
     /// Total value of unconfirmed (mempool) spendable coins.

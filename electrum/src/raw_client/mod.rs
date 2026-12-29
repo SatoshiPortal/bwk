@@ -297,9 +297,23 @@ impl Client {
         self.try_send_str(request).unwrap();
     }
 
-    pub fn try_send_batch(&mut self, requests: Vec<&Request>) -> Result<(), Error> {
-        let batch = serde_json::to_string(&requests).map_err(|_| Error::Batch)?;
-        self.try_send_str(&batch)
+    /// Write each of `batches` as an array on its own line, all in one write.
+    pub fn try_send_batches(&mut self, batches: &[&[Request]]) -> Result<(), Error> {
+        let lines = batches
+            .iter()
+            .map(|batch| serde_json::to_string(batch).map_err(|_| Error::Batch))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.try_send_str(&lines.join("\n"))
+    }
+
+    /// Write each of `requests` as an object on its own line, all in one
+    /// write.
+    pub fn try_send_requests(&mut self, requests: &[Request]) -> Result<(), Error> {
+        let lines = requests
+            .iter()
+            .map(|request| serde_json::to_string(request).map_err(|_| Error::SerializeRequest))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.try_send_str(&lines.join("\n"))
     }
 
     pub fn try_send(&mut self, request: &Request) -> Result<(), Error> {
@@ -308,12 +322,19 @@ impl Client {
     }
 
     pub fn try_send_str(&mut self, request: &str) -> Result<(), Error> {
+        // Send the request and its `\n` in one write. In two writes, each request
+        // can stall for about 40 ms:
+        // - Nagle's algorithm (on by default in TCP) holds a small write while
+        //   earlier data is not acked yet, so the `\n` waits for the request's ack.
+        // - The server delays that ack (about 40 ms on Linux), hoping to send it
+        //   along with a response, but it cannot respond before it gets the `\n`.
+        let line = format!("{request}\n");
         match self {
             Client::None => Err(Error::NotConfigured),
             Client::Tcp(c) => {
                 if let Some(stream) = c.stream.as_mut() {
                     let mut stream = stream.lock().map_err(|_| Error::Mutex)?;
-                    TcpClient::send(&mut stream, request)
+                    TcpClient::send(&mut stream, &line)
                 } else {
                     Err(Error::NotConnected)
                 }
@@ -321,7 +342,7 @@ impl Client {
             Client::Ssl(c) => {
                 if let Some(stream) = c.stream.as_mut() {
                     let mut stream = stream.lock().map_err(|_| Error::Mutex)?;
-                    SslClient::send(&mut stream, request)
+                    SslClient::send(&mut stream, &line)
                 } else {
                     Err(Error::NotConnected)
                 }

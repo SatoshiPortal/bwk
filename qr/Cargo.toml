@@ -1,6 +1,7 @@
 [package]
 name = "bwk-qr"
-version = "0.0.1"
+version = "0.1.0"
+description = "QR code generation and scanning, animated BBQR series and BIP-377 messages"
 edition.workspace = true
 authors.workspace = true
 license-file.workspace = true
@@ -10,7 +11,7 @@ readme = "README.md"
 
 [dependencies]
 bwk-bbqr = { workspace = true, optional = true }
-bipqr = { workspace = true, features = ["bitcoin_0_32"], optional = true }
+bip377 = { workspace = true, features = ["bitcoin_0_32"], optional = true }
 qrcodegen = { workspace = true, optional = true }
 quircs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -25,5 +26,5 @@ default = ["gen", "scan", "protocol"]
 gen = ["dep:qrcodegen"]
 scan = ["dep:quircs"]
 bbqr = ["gen", "scan", "dep:bwk-bbqr", "bwk-bbqr/zlib"]
-protocol = ["bbqr", "dep:bipqr"]
+protocol = ["bbqr", "dep:bip377"]
 serde = ["dep:serde"]

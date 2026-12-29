@@ -26,7 +26,7 @@ edition = "2021"
 rust-version = "1.89"
 authors = ["pythcoiner"]
 license-file = "LICENSE"
-repository = "https://github.com/pythcoiner/bwk"
+repository = "https://github.com/bwk-bitcoin/bwk"
 keywords = ["bitcoin"]
 readme = "README.md"
 
@@ -72,9 +72,9 @@ flume = "0.11"
 objc = "0.2"
 v4l = "0.14"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
-bwk-bbqr = { path = "bbqr" }
-bwk-deflate = { path = "deflate" }
-bipqr = { git = "https://github.com/pythcoiner/bipqr", rev = "d7363e0ea67af01b0407deff5f33c499a627f897", default-features = false }
+bwk-bbqr = { version = "0.1.0", path = "bbqr" }
+bwk-deflate = { version = "0.1.0", path = "deflate" }
+bip377 = { version = "0.0.1", default-features = false, features = ["coordinator", "signer"] }
 
 # spdk dependencies
 secp256k1_spscan-sys = { path = "secp256k1_spscan-sys" }
@@ -97,9 +97,9 @@ bwk-persist = { path = "persist" }
 bwk-utils = { path = "utils" }
 bwk-p2p = { path = "p2p" }
 bwk = { path = "bwk" }
-bwk-qr = { path = "qr", default-features = false }
-bwk-camera = { path = "camera" }
-bwk-address = { path = "address" }
+bwk-qr = { version = "0.1.0", path = "qr", default-features = false }
+bwk-camera = { version = "0.1.0", path = "camera" }
+bwk-address = { version = "0.1.0", path = "address" }
 # bwk-error is the in-house derive. Aliasing the package as `thiserror` is deliberate,
 # not an oversight: error definitions across the tree keep reading `thiserror::Error`,
 # so the switch is a one-line manifest change instead of a rename touching every error

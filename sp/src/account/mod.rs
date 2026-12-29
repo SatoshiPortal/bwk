@@ -24,6 +24,7 @@ use {
         blindbit::{self, InfoResponse},
         receiver::{bip39, SpReceiver},
         scan::{state::ScanState, ScanRuntimeConfig, ScanRuntimeConfigError},
+        verify::{self, Verifier},
     },
     bitcoin::{
         hashes::Hash,
@@ -35,8 +36,9 @@ use {
     bwk::{
         bwk_electrum::{
             address_store::AddressEntry,
-            coin_store::SpendRecorder,
+            coin_store::{coin_status, PaymentStatus, SpendRecorder},
             config::{Endpoint, ScannerConfig},
+            fanout::Fanout,
             header_follower::HeaderFollower,
             header_store::HeaderStore,
             label_store::{LabelKey, LabelStore},
@@ -45,6 +47,7 @@ use {
             raw_client::CertificateCheck,
             reconcile::Reconciler,
             scanner::ElectrumScanner,
+            tx_store::Inclusion,
         },
         persist::config_store::{ConfigStore, NoopConfigStore},
     },
@@ -389,7 +392,7 @@ fn sp_owned_outputs(
         .filter_map(|(output, vout)| {
             let (label, tweak) = owned_keys.get(&p2tr_output_key(&output.script_pubkey)?)?;
             let owned = crate::receiver::OwnedOutput {
-                blockheight: None,
+                inclusion: Inclusion::Unconfirmed,
                 tweak: tweak.to_be_bytes(),
                 amount: output.value,
                 script: output.script_pubkey.clone(),
@@ -506,6 +509,11 @@ pub struct Account<
     /// The validated header chain this account promotes its scanners against,
     /// and the endpoint it follows. `None` without a header scanner.
     headers: Option<HeaderFollower<RamProfile<DefaultBackend>>>,
+    /// Ticked by the scan when it records claims for `verifier`.
+    pub claims: Arc<Fanout<()>>,
+    /// Proves what the scan reports against `headers`. `None` without a header
+    /// scanner.
+    verifier: Option<Verifier<P>>,
 }
 
 #[cfg(feature = "mnemonic")]
@@ -701,6 +709,19 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             forward_header_progress(headers.store(), sender.clone());
             restamp_on_chain_tick(headers.store(), &tx_store, sender.clone());
         }
+        let claims = Arc::<Fanout<()>>::default();
+        let verifier = headers.as_ref().map(|headers| {
+            let stores = verify::Stores {
+                coin_store: coin_store.clone(),
+                tx_store: tx_store.clone(),
+                scan_state: scan_state.clone(),
+                header_store: headers.store().clone(),
+                sender: sender.clone(),
+            };
+            let mut verifier = Verifier::new(stores, claims.clone());
+            verifier.follow(header_store_target(&config, &scanners));
+            verifier
+        });
 
         let sub_accounts: Vec<SubAccount> = scanners
             .into_iter()
@@ -738,6 +759,8 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             sub_accounts,
             signing_manager,
             headers,
+            claims,
+            verifier,
         })
     }
 
@@ -856,7 +879,8 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             bwk::persist::build_backend(config.persistence, config.account_dir())?;
 
         let coin_store =
-            SpCoinStore::load_from_backend(backend.clone(), crate::account::coin_store::STORE_KEY)?;
+            SpCoinStore::load_from_backend(backend.clone(), crate::account::coin_store::STORE_KEY)?
+                .with_header_scanner(config.header_scanner);
         let label_store =
             LabelStore::load_from_backend(backend.clone(), bwk::persist::LABELS_STORE_KEY)?;
         let tx_store =
@@ -918,7 +942,7 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
     /// Seed one synthetic unspent owned outpoint so a benchmark's spend (input)
     /// sweep has an owned coin to scan for. Without one, the scan's spend phase
     /// short-circuits on an empty owned set and measures nothing; the fake
-    /// txid/blockheight never matches a real spent filter, so the coin survives
+    /// txid/block never matches a real spent filter, so the coin survives
     /// the whole range. Bench-only, not part of the wallet API.
     #[cfg(feature = "bench")]
     pub fn seed_synthetic_owned_coin(&self) {
@@ -929,12 +953,10 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
                 vout: 0,
             },
             crate::receiver::OwnedOutput {
-                blockheight: Some(
-                    bitcoin::absolute::Height::from_consensus(
-                        self.config.birthday_height.unwrap_or(0),
-                    )
-                    .expect("valid bench height"),
-                ),
+                inclusion: Inclusion::ConfirmedUnverified {
+                    height: self.config.birthday_height.unwrap_or(0),
+                    block_hash: bitcoin::BlockHash::all_zeros(),
+                },
                 tweak: [0u8; 32],
                 amount: bitcoin::Amount::from_sat(1),
                 script: bitcoin::ScriptBuf::new(),
@@ -949,14 +971,22 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         self.coin_store.lock().expect("poisoned").spendable_coins()
     }
 
-    /// Returns the total spendable balance in satoshis.
-    pub fn balance(&self) -> u64 {
-        self.spendable_coins().confirmed_balance
-    } // Transaction History
+    // Transaction History
 
     /// Returns all transaction entries.
     pub fn tx_history(&self) -> Vec<SpTxEntry> {
         self.tx_store.lock().expect("poisoned").transactions()
+    }
+
+    /// The payment status `inclusion` reads as. Without a header scanner nothing
+    /// will ever verify a report, so it reads as verified.
+    fn payment_status(&self, inclusion: &Inclusion) -> PaymentStatus {
+        match PaymentStatus::from(inclusion) {
+            PaymentStatus::ConfirmedUnverified if !self.config.header_scanner => {
+                PaymentStatus::Verified
+            }
+            status => status,
+        }
     }
 
     /// Returns a unified payment history across the SP store and every
@@ -1138,13 +1168,16 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         Some((fg, xpriv))
     }
 
-    /// Stop every sub-account scan, its reconcile pass, and the header
-    /// validator. The validator is only idled when this account opened it: one
-    /// handed in through [`Account::with_header_store`] is the sharer's to
-    /// stop.
+    /// Stop every sub-account scan, its reconcile pass, the verification of
+    /// the silent payment scan, and the header validator. The validator is
+    /// only idled when this account opened it: one handed in through
+    /// [`Account::with_header_store`] is the sharer's to stop.
     pub fn stop_electrum(&mut self) {
         for sub in &mut self.sub_accounts {
             sub.scanner.stop();
+        }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.stop();
         }
         if let Some(headers) = self.headers.as_mut() {
             headers.stop();
@@ -1155,7 +1188,7 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
     }
 
     /// Start every sub-account scan and its reconcile pass, and point the
-    /// header validator at the first endpoint they carry.
+    /// header validator and verifier at the first endpoint they carry.
     pub fn start_electrum(&mut self) {
         for sub in &mut self.sub_accounts {
             sub.scanner.start();
@@ -1205,22 +1238,35 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         })
     }
 
-    /// Point the header validator at the endpoint this account and its
-    /// sub-accounts currently point at.
+    /// Point the header validator and the verifier at the endpoint this account
+    /// and its sub-accounts currently point at.
     fn follow_header_target(&mut self) {
         let target = header_store_target(&self.config, self.scanners());
         if let Some(headers) = self.headers.as_mut() {
-            headers.follow(target, reconcilers(&self.sub_accounts));
+            headers.follow(target.clone(), reconcilers(&self.sub_accounts));
+        }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.follow(target);
         }
     }
 
-    /// Total balance across SP and all sub-accounts, the unconfirmed SP coins
-    /// of our own broadcasts included.
-    pub fn total_balance(&self) -> u64 {
-        let sp = self.spendable_coins();
-        let sp_balance = sp.confirmed_balance + sp.unconfirmed_balance;
-        let bip32_balance: u64 = self.scanners().map(|s| s.balance().0).sum();
-        sp_balance + bip32_balance
+    /// The value of the coins that can be spent now, across SP and all
+    /// sub-accounts. An unverified coin counts when it is in a sub-account, not
+    /// when it is an SP one.
+    pub fn spendable_balance(&self) -> Amount {
+        let sp = self
+            .coin_store
+            .lock()
+            .expect("poisoned")
+            .spendable_balance();
+        let sub_accounts: u64 = self
+            .scanners()
+            .map(|scanner| {
+                let state = scanner.spendable_coins();
+                state.confirmed_balance + state.unverified_balance + state.unconfirmed_balance
+            })
+            .sum();
+        sp + Amount::from_sat(sub_accounts)
     }
 
     /// All coins from the SP account and every sub-account, keyed by outpoint.
@@ -1337,7 +1383,8 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
                     if !entry.is_spendable() {
                         return Err(TxRequestError::CoinNotSpendable(*outpoint));
                     }
-                    builder.add_input(sp_coin_entry_to_coin(*outpoint, entry));
+                    let status = coin_status(entry.inclusion(), self.config.header_scanner);
+                    builder.add_input(sp_coin_entry_to_coin(*outpoint, entry, status));
                     continue;
                 }
                 let mut found = false;
@@ -1410,24 +1457,28 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         builder.generate().map_err(Into::into)
     }
 
-    /// SP spendable summary plus every sub-account's spendable summary, summed.
-    pub fn all_spendable_coins(&self) -> crate::account::unified::SpendableSummary {
-        use crate::account::unified::SpendableSummary;
+    /// The balances of the SP account and every sub-account, summed.
+    pub fn balances(&self) -> crate::account::unified::Balances {
+        use crate::account::unified::Balances;
         let sp = self.spendable_coins();
-        let mut summary = SpendableSummary {
+        let mut balances = Balances {
             confirmed_count: sp.confirmed_coins as u64,
             confirmed_balance: Amount::from_sat(sp.confirmed_balance),
+            unverified_count: sp.unverified_coins as u64,
+            unverified_balance: Amount::from_sat(sp.unverified_balance),
             unconfirmed_count: sp.unconfirmed_coins as u64,
             unconfirmed_balance: Amount::from_sat(sp.unconfirmed_balance),
         };
         for scanner in self.scanners() {
             let s = scanner.spendable_coins();
-            summary.confirmed_count += s.confirmed_coins as u64;
-            summary.confirmed_balance += Amount::from_sat(s.confirmed_balance);
-            summary.unconfirmed_count += s.unconfirmed_coins as u64;
-            summary.unconfirmed_balance += Amount::from_sat(s.unconfirmed_balance);
+            balances.confirmed_count += s.confirmed_coins as u64;
+            balances.confirmed_balance += Amount::from_sat(s.confirmed_balance);
+            balances.unverified_count += s.unverified_coins as u64;
+            balances.unverified_balance += Amount::from_sat(s.unverified_balance);
+            balances.unconfirmed_count += s.unconfirmed_coins as u64;
+            balances.unconfirmed_balance += Amount::from_sat(s.unconfirmed_balance);
         }
-        summary
+        balances
     }
     // Transaction Building
 
@@ -1866,6 +1917,9 @@ impl<P: crate::profile::SpStorageProfile> Drop for Account<P> {
         if let Some(handle) = self.broadcast_handle.take() {
             let _ = handle.join();
         }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.join();
+        }
         self.persist();
     }
 }
@@ -1912,7 +1966,11 @@ pub fn backend_block_height(blindbit_url: String) -> Result<u32, AccountError> {
 /// `TxBuilder::add_input`. The taproot key-spend satisfaction weight
 /// ([`bwk_coin::TAPROOT_KEYSPEND_SATISFACTION_WU`]) is used because SP outputs
 /// are always single-key taproot.
-pub fn sp_coin_entry_to_coin(outpoint: OutPoint, entry: &SpCoinEntry) -> bwk_coin::Coin {
+pub fn sp_coin_entry_to_coin(
+    outpoint: OutPoint,
+    entry: &SpCoinEntry,
+    status: bwk_coin::CoinStatus,
+) -> bwk_coin::Coin {
     bwk_coin::Coin {
         txout: bitcoin::TxOut {
             value: entry.amount(),
@@ -1921,7 +1979,7 @@ pub fn sp_coin_entry_to_coin(outpoint: OutPoint, entry: &SpCoinEntry) -> bwk_coi
         outpoint,
         height: entry.height().map(u64::from),
         sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-        status: entry.coin_status(),
+        status,
         label: None,
         satisfaction_size: bwk_coin::TAPROOT_KEYSPEND_SATISFACTION_WU,
         spend_info: bwk_coin::CoinSpendInfo::Sp {
@@ -1958,10 +2016,12 @@ pub(crate) mod mnemonic_probe {
 mod tests {
     use super::*;
     use crate::{
-        account::{recipient::TxBuilderSpExt, tx_store::header_store_with_block_time},
+        account::{
+            recipient::TxBuilderSpExt, tx_store::header_store_with_block_time, unified::Balances,
+        },
         receiver::OwnedOutput,
     };
-    use bitcoin::{absolute::Height, hashes::hash160, secp256k1::Parity};
+    use bitcoin::{hashes::hash160, secp256k1::Parity};
     use bwk::bwk_electrum::raw_client::CertificateCheck;
     use std::path::PathBuf;
 
@@ -2014,7 +2074,10 @@ mod tests {
         let txid = tx.compute_txid();
         let mut entry = SpTxEntry::with_tx(txid, previous_body.clone());
         entry.fee = Some(2);
-        entry.height = Some(3);
+        entry.inclusion = Inclusion::ConfirmedUnverified {
+            height: 3,
+            block_hash: bitcoin::BlockHash::all_zeros(),
+        };
         entry.timestamp = Some(4);
         entry.label = Some("label".to_string());
         account.tx_store.lock().expect("poisoned").insert(entry);
@@ -2031,7 +2094,7 @@ mod tests {
                 sp_outputs: BTreeMap::from([(
                     OutPoint::new(txid, 0),
                     crate::receiver::OwnedOutput {
-                        blockheight: None,
+                        inclusion: Inclusion::Unconfirmed,
                         tweak: [0; 32],
                         amount: Amount::from_sat(5),
                         script: ScriptBuf::new(),
@@ -2050,7 +2113,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.tx, Some(previous_body));
         assert_eq!(entry.fee, Some(2));
-        assert_eq!(entry.height, Some(3));
+        assert_eq!(entry.height(), Some(3));
         assert_eq!(entry.timestamp, Some(4));
         assert_eq!(entry.label.as_deref(), Some("label"));
         assert_eq!(entry.change, 5);
@@ -2081,9 +2144,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unverified_sub_account_coin_is_spendable_and_counted_apart() {
+        let account = account_with_an_unconfirmed_taproot_coin();
+        let scanner = account.scanners().next().unwrap();
+        let mut coin_store = scanner.coin_store().lock().unwrap();
+        let txid = coin_store.tx_history()[0].txid();
+        coin_store.tx_store_mut().update_inclusion(
+            &txid,
+            Inclusion::ConfirmedUnverified {
+                height: 100,
+                block_hash: bitcoin::BlockHash::all_zeros(),
+            },
+        );
+        coin_store.generate();
+        drop(coin_store);
+
+        assert_eq!(
+            account.balances(),
+            Balances {
+                unverified_count: 1,
+                unverified_balance: Amount::from_sat(50_000_000),
+                ..Default::default()
+            }
+        );
+        assert_eq!(account.spendable_balance(), Amount::from_sat(50_000_000));
+    }
+
+    #[test]
     fn a_self_send_to_sp_records_its_sp_outputs_unconfirmed() {
         let account = account_with_an_unconfirmed_taproot_coin();
-        let before = account.total_balance();
+        let before = account.spendable_balance().to_sat();
         assert_eq!(before, 50_000_000);
 
         let mut builder = account.tx_builder().feerate(1000);
@@ -2109,11 +2199,10 @@ mod tests {
             coins.iter().map(SpCoinEntry::amount_sat).sum::<u64>(),
             outputs
         );
-        let summary = account.all_spendable_coins();
-        assert_eq!(summary.unconfirmed_balance, Amount::from_sat(outputs));
-        assert_eq!(summary.confirmed_balance, Amount::ZERO);
-        assert_eq!(account.balance(), 0);
-        assert_eq!(account.total_balance(), before - fee);
+        let balances = account.balances();
+        assert_eq!(balances.unconfirmed_balance, Amount::from_sat(outputs));
+        assert_eq!(balances.confirmed_balance, Amount::ZERO);
+        assert_eq!(account.spendable_balance(), Amount::from_sat(before - fee));
         assert!(account
             .all_coins()
             .values()
@@ -2971,12 +3060,51 @@ mod tests {
 
     fn fake_sp_owned(spk: bitcoin::ScriptBuf, seed: u8) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(100).unwrap()),
+            inclusion: Inclusion::ConfirmedUnverified {
+                height: 100,
+                block_hash: bitcoin::BlockHash::all_zeros(),
+            },
             tweak: [seed; 32],
             amount: bitcoin::Amount::from_sat(10_000),
             script: spk,
             label: None,
             spend_status: crate::receiver::OutputSpendStatus::Unspent,
+        }
+    }
+
+    /// The payment status of a silent payment receive with `inclusion`.
+    fn receive_status(inclusion: Inclusion, header_scanner: bool) -> PaymentStatus {
+        let mut config = test_config();
+        config.header_scanner = header_scanner;
+        let account = Account::new(config).unwrap();
+        let output = OwnedOutput {
+            inclusion,
+            ..fake_sp_owned(fake_tr_spk(1), 1)
+        };
+        let outpoint = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        account.coin_store.lock().unwrap().insert(outpoint, output);
+        account.payment_history()[0].status
+    }
+
+    #[test]
+    fn a_receive_reads_as_verified_once_proven_or_without_header_scanner() {
+        let block_hash = bitcoin::BlockHash::all_zeros();
+        let height = 100;
+        let reported = Inclusion::ConfirmedUnverified { height, block_hash };
+        let proven = Inclusion::Verified { height, block_hash };
+        let failed = Inclusion::VerifyFailed { height, block_hash };
+        for (inclusion, header_scanner, expected) in [
+            (Inclusion::Unconfirmed, true, PaymentStatus::Unconfirmed),
+            (reported.clone(), true, PaymentStatus::ConfirmedUnverified),
+            (reported, false, PaymentStatus::Verified),
+            (proven, true, PaymentStatus::Verified),
+            (failed, true, PaymentStatus::VerifyFailed),
+        ] {
+            assert_eq!(
+                receive_status(inclusion.clone(), header_scanner),
+                expected,
+                "{inclusion:?} with header scanner {header_scanner}"
+            );
         }
     }
 
@@ -3151,7 +3279,10 @@ mod tests {
     fn insert_undated_tx(account: &Account, height: u32) -> Txid {
         let txid = Txid::from_byte_array([0x44; 32]);
         let mut entry = SpTxEntry::new(txid);
-        entry.height = Some(height);
+        entry.inclusion = Inclusion::ConfirmedUnverified {
+            height,
+            block_hash: bitcoin::BlockHash::all_zeros(),
+        };
         entry.change = 1_000;
         account.tx_store.lock().unwrap().insert(entry);
         txid
@@ -3414,14 +3545,12 @@ impl<P: crate::profile::SpStorageProfile> bwk::bwk_electrum::history::AccountHis
                 let received = map.entry(op.txid).or_default();
                 received.owned_out = received.owned_out.saturating_add(entry.amount_sat());
                 received.owned_vouts.insert(op.vout);
-                if let Some(height) = entry.height() {
-                    if received.height.is_none() {
-                        received.height = Some(height as u64);
-                    }
-                    received.status = received
-                        .status
-                        .merge(bwk::bwk_electrum::coin_store::PaymentStatus::Verified);
+                if received.height.is_none() {
+                    received.height = entry.height().map(u64::from);
                 }
+                received.status = received
+                    .status
+                    .merge(self.payment_status(entry.inclusion()));
                 if let crate::receiver::OutputSpendStatus::Spent { txid, .. } = entry.status() {
                     let spent_in = bitcoin::Txid::from_byte_array(*txid);
                     let spent = map.entry(spent_in).or_default();
@@ -3438,18 +3567,16 @@ impl<P: crate::profile::SpStorageProfile> bwk::bwk_electrum::history::AccountHis
             let tx_store = self.tx_store.lock().expect("poisoned");
             for e in tx_store.transactions() {
                 let c = map.entry(e.txid).or_default();
-                if let Some(h) = e.height {
+                if let Some(h) = e.height() {
                     c.height = Some(h as u64);
-                    c.status = c
-                        .status
-                        .merge(bwk::bwk_electrum::coin_store::PaymentStatus::Verified);
                 }
+                c.status = c.status.merge(self.payment_status(e.inclusion()));
                 if c.timestamp.is_none() {
                     // A header that landed after the last restamp still dates
                     // the tx, read only: the restamp is what writes it.
                     c.timestamp = e
                         .timestamp
-                        .or_else(|| header_time(header_store?, e.height?));
+                        .or_else(|| header_time(header_store?, e.height()?));
                 }
                 if c.tx.is_none() {
                     c.tx = e.tx.clone();

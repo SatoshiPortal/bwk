@@ -12,6 +12,7 @@ pub mod receiver;
 pub mod scan;
 pub mod seed;
 mod thread_pool;
+pub mod verify;
 
 pub use bwk;
 

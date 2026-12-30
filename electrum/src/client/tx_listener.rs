@@ -14,9 +14,15 @@ use std::{collections::BTreeMap, fmt::Debug, sync::mpsc};
 
 use super::{
     decode_tx_merkle_branch,
-    listener::{dispatch_batch, run_listener, Dispatch, Flow},
+    listener::{dispatch_batch, run_listener, Dispatch, Flow, ListenerRequest},
     Client, CoinError, CoinRequest, CoinResponse,
 };
+
+impl ListenerRequest for CoinRequest {
+    fn is_stop(&self) -> bool {
+        matches!(self, Self::Stop)
+    }
+}
 
 /// Request-id and script-hash tracking shared by the request and response
 /// halves of the listener.

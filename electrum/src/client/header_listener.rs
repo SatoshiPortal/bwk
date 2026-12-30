@@ -10,9 +10,15 @@ use miniscript::bitcoin::block::Header as BlockHeader;
 use std::{collections::BTreeMap, fmt::Debug, sync::mpsc};
 
 use super::{
-    listener::{dispatch_batch, run_listener, Dispatch, Flow},
+    listener::{dispatch_batch, run_listener, Dispatch, Flow, ListenerRequest},
     Client, DecodeError, HeaderError, HeaderRequest, HeaderResponse,
 };
+
+impl ListenerRequest for HeaderRequest {
+    fn is_stop(&self) -> bool {
+        matches!(self, Self::Stop)
+    }
+}
 
 #[derive(Default)]
 struct HeaderState {

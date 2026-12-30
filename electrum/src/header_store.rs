@@ -2464,7 +2464,13 @@ mod tests {
         params::Params,
         BlockHash, CompactTarget, TxMerkleNode,
     };
-    use std::{fs, str::FromStr};
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        str::FromStr,
+    };
     use temp_dir::TempDir;
 
     fn raw_header(h: &Header) -> [u8; Header::SIZE] {
@@ -2668,6 +2674,71 @@ mod tests {
             "stopped worker must not subscribe"
         );
         assert_eq!(store.tip(), tip_before, "stopped worker must not write");
+    }
+
+    /// A local server that answers the version handshake of the two
+    /// connections a store opens, reads the header subscription and answers
+    /// nothing more. Returns its port, a receiver that yields once the
+    /// subscription is read, and a sender that keeps both connections open
+    /// until it is dropped.
+    fn server_silent_after_subscribe() -> (u16, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (subscribed, on_subscribe) = mpsc::channel();
+        let (hold, held) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut connection = BufReader::new(stream);
+                let mut line = String::new();
+                connection.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let answer = json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": ["electrs/0.10.9", "1.4"],
+                });
+                connection
+                    .get_mut()
+                    .write_all(format!("{answer}\n").as_bytes())
+                    .unwrap();
+                connections.push(connection);
+            }
+            // The header worker's connection is the first one the store opens.
+            let mut line = String::new();
+            connections[0].read_line(&mut line).unwrap();
+            assert!(line.contains("blockchain.headers.subscribe"));
+            subscribed.send(()).unwrap();
+            let _ = held.recv();
+        });
+        (port, on_subscribe, hold)
+    }
+
+    /// The worker waits for the server's first tip, and `Drop` joins the
+    /// worker: a server that never sends that tip must not keep the store
+    /// from closing.
+    #[test]
+    fn drop_returns_while_the_first_tip_is_awaited() {
+        let (port, subscribed, _server) = server_silent_after_subscribe();
+        let store = HeaderStore::start_or_open(
+            Some("127.0.0.1".to_string()),
+            Some(port),
+            Network::Regtest,
+            None,
+            None,
+            CertificateCheck::Validate,
+        )
+        .unwrap();
+        subscribed.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (closed, on_close) = mpsc::channel();
+        thread::spawn(move || {
+            drop(store);
+            closed.send(()).unwrap();
+        });
+
+        on_close.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]

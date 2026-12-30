@@ -1211,6 +1211,38 @@ mod tests {
         ));
     }
 
+    /// A connection gone silent leaves its ping unanswered: a stop must not
+    /// wait behind it.
+    #[test]
+    fn stop_is_acknowledged_while_a_ping_is_unanswered() {
+        let (request, response, mut server) = listener_on_fake_server("electrs/0.10.9");
+        let (method, _) = read_request(&mut server);
+        assert_eq!(method, "server.ping");
+
+        request.send(CoinRequest::Stop).unwrap();
+
+        assert!(matches!(
+            response.recv_timeout(PING_INTERVAL * 5),
+            Ok(CoinResponse::Stopped)
+        ));
+    }
+
+    #[test]
+    fn stop_is_acknowledged_while_the_header_subscription_is_unanswered() {
+        let (client, mut server) = client_on_fake_server("electrs/0.10.9");
+        let (request, response) = client.listen_headers::<HeaderRequest, HeaderResponse>();
+        request.send(HeaderRequest::Subscribe).unwrap();
+        let (method, _) = read_request(&mut server);
+        assert_eq!(method, "blockchain.headers.subscribe");
+
+        request.send(HeaderRequest::Stop).unwrap();
+
+        assert!(matches!(
+            response.recv_timeout(PING_INTERVAL * 5),
+            Ok(HeaderResponse::Stopped)
+        ));
+    }
+
     #[test]
     fn decode_tx_merkle_branch_sample() {
         // Sample from electrum/src/electrum/response.rs::tests::tx_get_merkle.

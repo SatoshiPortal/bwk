@@ -56,6 +56,12 @@ pub(super) enum Flow {
     Terminate,
 }
 
+/// What the shared loop reads of a consumer request before dispatching it.
+pub(super) trait ListenerRequest {
+    /// True for the request that ends the listener.
+    fn is_stop(&self) -> bool;
+}
+
 /// Shared loop for the tx and header listeners. It owns the consumer drain, the
 /// pending-request gate + stall-resend, the answered-id tracking and the
 /// backoff; the per-listener request dispatch and response handling are passed
@@ -66,6 +72,11 @@ pub(super) enum Flow {
 /// Recovery is the consumer's responsibility (e.g. `HeaderStore::restart()`).
 /// The connection is pinged every [`PING_INTERVAL`]; pongs never reach the
 /// consumer.
+///
+/// A stop request is dispatched as soon as it is read, ahead of the
+/// pending-request gate: a server that went silent never answers the pending
+/// batch, and the consumer that asked to stop waits for the acknowledgement
+/// before it can close. The requests still queued are dropped with it.
 pub(super) fn run_listener<RQ, RS, Req, S>(
     mut client: Client,
     send: mpsc::Sender<RS>,
@@ -76,6 +87,7 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
     transport_err: impl Fn(raw_client::Error) -> RS,
 ) where
     RQ: Into<Req>,
+    Req: ListenerRequest,
 {
     // The requests of the window written and still awaiting a response, and
     // those the server takes only once they are answered. electrs streams
@@ -120,7 +132,14 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
         // seen; processing stays gated on an empty pending batch below.
         loop {
             match recv.try_recv() {
-                Ok(rq) => inbox.push_back(rq.into()),
+                Ok(rq) => {
+                    let rq = rq.into();
+                    if rq.is_stop() {
+                        dispatch(&mut client, &mut state, rq, &send);
+                        return;
+                    }
+                    inbox.push_back(rq);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
